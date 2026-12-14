@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Chess Coach AI</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/chess.js/0.10.3/chess.min.js"></script>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/chessboard-js/1.0.0/chessboard-1.0.0.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/chessboard-js/1.0.0/chessboard-1.0.0.min.js"></script>
+<style>
+  :root{ --bg:#0a0a0a; --panel:#141414; --accent:#ff3b3b; --ok:#39d353; --warn:#ffb347; --text:#eee; }
+  *{ box-sizing:border-box; margin:0; font-family:'Segoe UI',system-ui,sans-serif; }
+  body{ background:var(--bg); color:var(--text); padding:12px; max-width:520px; margin:auto; }
+  h1{ font-size:1.1rem; text-align:center; color:var(--accent); letter-spacing:2px; margin-bottom:8px; }
+  #board{ width:100%; max-width:440px; margin:0 auto; touch-action:manipulation; }
+  .panel{ background:var(--panel); border:1px solid #333; border-radius:14px; padding:12px; margin:10px 0; }
+  #coachMsg{ font-size:1rem; line-height:1.5; min-height:3em; }
+  .good{ color:var(--ok); } .bad{ color:var(--accent); } .info{ color:var(--warn); }
+  .row{ display:flex; gap:8px; flex-wrap:wrap; }
+  button{ flex:1; min-width:100px; padding:12px; border:none; border-radius:10px;
+    background:var(--accent); color:#fff; font-weight:600; font-size:.9rem; }
+  button.secondary{ background:#333; }
+  #eval{ font-size:.85rem; color:#888; }
+  select{ background:#222; color:#fff; border:1px solid #444; border-radius:8px; padding:8px; width:100%; }
+</style>
+</head>
+<body>
+<h1>&#9823; CHESS COACH AI</h1>
+<div id="board"></div>
+
+<div class="panel"><b>Coach says:</b><div id="coachMsg" class="info">Drag a piece to start. I'll guide you every move.</div></div>
+<div class="panel">
+  <div class="row">
+    <button onclick="coachMove()">&#128483; Suggest Move</button>
+    <button class="secondary" onclick="undo()">&#8617; Undo</button>
+    <button class="secondary" onclick="newGame()">&#10022; New Game</button>
+  </div>
+  <div id="eval">Engine: loading&#8230;</div>
+</div>
+<div class="panel">
+  <label>Coach voice level:</label>
+  <select id="voiceLevel" onchange="saveSettings()">
+    <option value="full" selected>Full coaching (explain why)</option>
+    <option value="hint">Short hints only</option>
+    <option value="silent">Silent (visual only)</option>
+  </select>
+</div>
+
+<script>
+const game = new Chess();
+let board, engine, engineReady = false, lastEval = null, myColor = 'w';
+const PIECE_BASE = 'https://cdnjs.cloudflare.com/ajax/libs/chessboard-js/1.0.0/img/chesspieces/wikipedia/{piece}.png';
+
+board = Chessboard('board', {
+  draggable: true, position: 'start', pieceTheme: PIECE_BASE,
+  onDragStart: (src, piece) => {
+    if (game.game_over() || game.turn() !== myColor || piece[0] !== myColor) return false;
+  },
+  onDrop: (src, dst) => {
+    const mv = game.move({ from: src, to: dst, promotion: 'q' });
+    if (mv === null) return 'snapback';
+    board.position(game.fen());
+    afterMyMove(mv);
+  },
+  onSnapEnd: () => board.position(game.fen())
+});
+
+// --- Stockfish WASM engine ---
+try {
+  engine = new Worker('https://cdn.jsdelivr.net/npm/stockfish@10.0.2/src/stockfish.js');
+  engine.onmessage = e => {
+    const line = typeof e.data === 'string' ? e.data : (e.data && e.data.data) || '';
+    if (line.startsWith('uciok')) { engine.postMessage('setoption name Skill Level value 20'); engineReady = true; setEval('Engine ready \u2714'); }
+    if (line.startsWith('info depth') && line.includes('score cp')) {
+      const m = line.match(/score cp (-?\d+)/);
+      if (m) lastEval = game.turn() === myColor ? parseInt(m[1]) : -parseInt(m[1]);
+    }
+    if (line.startsWith('bestmove')) { const r = pendingResolve; pendingResolve = null; r && r(line.split(' ')[1]); }
+  };
+  engine.postMessage('uci');
+} catch (err) {
+  setEval('Engine failed to load \u2014 suggestions unavailable');
+}
+let pendingResolve = null;
+
+function analyze(depth, cb) {
+  if (!engineReady) { setTimeout(()=>cb(null), 400); return; }
+  pendingResolve = cb;
+  engine.postMessage('position fen ' + game.fen());
+  engine.postMessage('go depth ' + depth);
+}
+
+function afterMyMove() {
+  analyze(12, engineBest => {
+    if (!engineBest) return say('Thinking\u2026', 'info');
+    const pretty = humanMove(engineBest);
+    const why = whyReason(engineBest);
+    if (lastEval !== null) {
+      if (lastEval > 150) say(`You're ahead (+${(lastEval/100).toFixed(1)}). Keep it simple: ${pretty}. ${why}`, 'good', true);
+      else if (lastEval < -150) say(`You're worse (${(lastEval/100).toFixed(1)}). Best try: ${pretty}. ${why}`, 'bad', true);
+      else say(`Roughly balanced. Suggestion: ${pretty}. ${why}`, 'info', true);
+    } else say(`Suggestion: ${pretty}. ${why}`, 'info', true);
+  });
+}
+
+function coachMove() {
+  analyze(15, best => {
+    if (!best) return say('Engine still warming up, try again in a second.', 'info');
+    say(`Play ${humanMove(best)}. ${whyReason(best)}`, 'good', true);
+  });
+}
+
+function humanMove(uci) {
+  const from = uci.slice(0,2), to = uci.slice(2,4), promo = uci[4];
+  const mv = game.move({ from, to, promotion: promo || 'q' });
+  let text = mv ? mv.san : uci;
+  if (mv) game.undo();
+  return text;
+}
+
+function whyReason(uci) {
+  const to = uci.slice(2,4);
+  const p = game.get(to);
+  if (game.in_check()) return 'It also deals with the check.';
+  if (p && p.type === 'p' && ['1','8'].includes(to[1])) return 'It promotes your pawn \u2014 huge material gain.';
+  if (p) return `It targets the piece on ${to}.`;
+  return 'It improves your position and safety.';
+}
+
+function say(msg, cls, speak) {
+  const el = document.getElementById('coachMsg');
+  el.textContent = msg; el.className = cls || 'info';
+  if (speak && document.getElementById('voiceLevel').value !== 'silent' && 'speechSynthesis' in window) {
+    const u = new SpeechSynthesisUtterance(msg);
+    u.rate = 1.05; speechSynthesis.cancel(); speechSynthesis.speak(u);
+  }
+}
+function setEval(t){ document.getElementById('eval').textContent = t; }
+function saveSettings(){ localStorage.ccVoice = document.getElementById('voiceLevel').value; }
+function undo(){ game.undo(); game.undo(); board.position(game.fen()); say('Took back one move for both sides.', 'info'); }
+function newGame(){ game.reset(); board.position('start'); myColor='w'; say('New game. You are White \u2014 good luck!', 'good'); }
+
+if (localStorage.ccVoice) document.getElementById('voiceLevel').value = localStorage.ccVoice;
+setTimeout(()=>window.dispatchEvent(new Event('resize')), 100);
+</script>
+</body>
+</html>
